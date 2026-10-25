@@ -1,0 +1,18 @@
+[package]
+name = "mini2-GOMS"
+version = "1.0.0"
+edition = "2021"
+
+[[bin]]
+name = "micro_redis"
+path = "src/main.rs"
+
+[lib]
+name = "micro_redis"
+path = "src/server.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
