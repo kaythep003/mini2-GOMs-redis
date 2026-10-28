@@ -1,6 +1,7 @@
+use std::time::Duration;
 use crate::db::{Server, NUM_DBS};
 use crate::frame::Frame;
-
+const MAX_BLOCKING_KEYS: usize = 5;
 
 pub struct ConnState {
     pub selected: usize,
@@ -42,6 +43,22 @@ pub fn parse_command(frame: Frame) -> Result<Vec<Vec<u8>>, Frame> {
             "ERR Protocol error: expected array of bulk strings",
         )),
     }
+}
+
+fn parse_timeout(raw: &[u8]) -> Result<Option<Duration>, Frame> {
+    let secs = std::str::from_utf8(raw)
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|f| f.is_finite())
+        .ok_or_else(|| Frame::error("ERR timeout is not a float or out of range"))?;
+    if secs < 0.0 {
+        return Err(Frame::error("ERR timeout is negative"));
+    }
+
+    if secs == 0.0 || secs > 3.0e8 {
+        return Ok(None);
+    }
+    Ok(Some(Duration::from_secs_f64(secs)))
 }
 
 pub async fn execute(args: Vec<Vec<u8>>, server: &Server, conn: &mut ConnState) -> Frame {
@@ -107,7 +124,7 @@ pub async fn execute(args: Vec<Vec<u8>>, server: &Server, conn: &mut ConnState) 
                 return arity_err(&name);
             }
             let db = server.lock(conn.selected);
-            // A key repeated in the arguments is counted each time.
+
             let count = args.iter().filter(|k| db.exists(k)).count();
             drop(db);
             Frame::Integer(count as i64)
@@ -127,6 +144,33 @@ pub async fn execute(args: Vec<Vec<u8>>, server: &Server, conn: &mut ConnState) 
             }
         }
 
-        _ => Frame::Error(format!("ERR unknown command '{}'", name.to_ascii_lowercase())),
+        "BLPOP" | "BRPOP" => {
+            if args.len() < 2 {
+                return arity_err(&name);
+            }
+            let (keys, last) = args.split_at(args.len() - 1);
+            if keys.len() > MAX_BLOCKING_KEYS {
+                return Frame::error("ERR a blocking pop can wait on at most 5 keys");
+            }
+            let timeout = match parse_timeout(&last[0]) {
+                Ok(t) => t,
+                Err(e) => return e,
+            };
+            let front = name == "BLPOP";
+            match server
+                .blocking_pop(conn.selected, keys, front, timeout)
+                .await
+            {
+                Ok(Some((key, value))) => Frame::Array(vec![Frame::Bulk(key), Frame::Bulk(value)]),
+                Ok(None) => Frame::NullArray,
+                Err(WrongType) => wrongtype(),
+            }
+        }
+
+        _ => Frame::Error(format!("ERR unknown command '{}'",
+                                  name.to_ascii_lowercase()
+        )),
     }
 }
+
+
