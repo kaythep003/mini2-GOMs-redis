@@ -14,6 +14,7 @@ pub async fn handle(mut stream: TcpStream, server: Arc<Server>) -> io::Result<()
     let mut conn = ConnState::new();
 
     loop {
+        let mut pos = 0;
         loop {
             match frame::parse(&buf) {
                 Ok(Some((request, used))) => {
@@ -28,11 +29,9 @@ pub async fn handle(mut stream: TcpStream, server: Arc<Server>) -> io::Result<()
                                     reply = &mut fut => break reply,
                                     n = stream.read_buf(&mut buf) => {
                                         if n? == 0 {
-                                            // Client left while we were blocked. Returning
-                                            // drops `fut`, which unregisters its waiter.
                                             return Ok(());
                                         }
-                                        // Extra bytes are kept in `buf` for later.
+
                                     }
                                 }
                             }
@@ -43,9 +42,11 @@ pub async fn handle(mut stream: TcpStream, server: Arc<Server>) -> io::Result<()
                     reply.encode(&mut out);
                     stream.write_all(&out).await?;
                 }
-                Ok(None) => break, // need more bytes
+                Ok(None) => {
+                    buf.drain(..pos);
+                    break;
+                }
                 Err(e) => {
-                    // Malformed RESP: tell the client, then close.
                     out.clear();
                     Frame::Error(format!("ERR Protocol error: {e}")).encode(&mut out);
                     let _ = stream.write_all(&out).await;
@@ -59,5 +60,8 @@ pub async fn handle(mut stream: TcpStream, server: Arc<Server>) -> io::Result<()
         if n == 0 {
             return Ok(());
         }
+
     }
 }
+
+
