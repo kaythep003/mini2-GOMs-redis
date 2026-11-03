@@ -16,9 +16,9 @@ pub async fn handle(mut stream: TcpStream, server: Arc<Server>) -> io::Result<()
     loop {
         let mut pos = 0;
         loop {
-            match frame::parse(&buf) {
+            match frame::parse(&buf[pos..]) {
                 Ok(Some((request, used))) => {
-                    buf.drain(..used);
+                    pos += used;
                     let reply = match parse_command(request) {
                         Ok(args) => {
                             let fut = execute(args, &server, &mut conn);
@@ -29,9 +29,9 @@ pub async fn handle(mut stream: TcpStream, server: Arc<Server>) -> io::Result<()
                                     reply = &mut fut => break reply,
                                     n = stream.read_buf(&mut buf) => {
                                         if n? == 0 {
+
                                             return Ok(());
                                         }
-
                                     }
                                 }
                             }
@@ -55,13 +55,9 @@ pub async fn handle(mut stream: TcpStream, server: Arc<Server>) -> io::Result<()
             }
         }
 
-
         let n = stream.read_buf(&mut buf).await?;
         if n == 0 {
             return Ok(());
         }
-
     }
 }
-
-

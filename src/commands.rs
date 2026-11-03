@@ -1,10 +1,14 @@
 use std::time::Duration;
-use crate::db::{Server, NUM_DBS};
+
+use crate::db::{IncrError, Server, WrongType, NUM_DBS};
 use crate::frame::Frame;
+
+
 const MAX_BLOCKING_KEYS: usize = 5;
 
 pub struct ConnState {
     pub selected: usize,
+
     pub first_command: bool,
 }
 
@@ -54,12 +58,12 @@ fn parse_timeout(raw: &[u8]) -> Result<Option<Duration>, Frame> {
     if secs < 0.0 {
         return Err(Frame::error("ERR timeout is negative"));
     }
-
     if secs == 0.0 || secs > 3.0e8 {
         return Ok(None);
     }
     Ok(Some(Duration::from_secs_f64(secs)))
 }
+
 
 pub async fn execute(args: Vec<Vec<u8>>, server: &Server, conn: &mut ConnState) -> Frame {
     let was_first = std::mem::replace(&mut conn.first_command, false);
@@ -124,10 +128,39 @@ pub async fn execute(args: Vec<Vec<u8>>, server: &Server, conn: &mut ConnState) 
                 return arity_err(&name);
             }
             let db = server.lock(conn.selected);
-
             let count = args.iter().filter(|k| db.exists(k)).count();
             drop(db);
             Frame::Integer(count as i64)
+        }
+
+        "SADD" => {
+            if args.len() < 2 {
+                return arity_err(&name);
+            }
+            let result = server
+                .lock(conn.selected)
+                .sadd(args[0].clone(), args[1..].to_vec());
+            match result {
+                Ok(added) => Frame::Integer(added as i64),
+                Err(_) => wrongtype(),
+            }
+        }
+
+        "INCR" => {
+            if args.len() != 1 {
+                return arity_err(&name);
+            }
+            let result = server.lock(conn.selected).incr(&args[0]);
+            match result {
+                Ok(n) => Frame::Integer(n),
+                Err(IncrError::WrongType) => wrongtype(),
+                Err(IncrError::NotInteger) => {
+                    Frame::error("ERR value is not an integer or out of range")
+                }
+                Err(IncrError::Overflow) => {
+                    Frame::error("ERR increment or decrement would overflow")
+                }
+            }
         }
 
         "LPUSH" | "RPUSH" => {
@@ -167,10 +200,9 @@ pub async fn execute(args: Vec<Vec<u8>>, server: &Server, conn: &mut ConnState) 
             }
         }
 
-        _ => Frame::Error(format!("ERR unknown command '{}'",
-                                  name.to_ascii_lowercase()
+        _ => Frame::Error(format!(
+            "ERR unknown command '{}'",
+            name.to_ascii_lowercase()
         )),
     }
 }
-
-

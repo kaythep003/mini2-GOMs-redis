@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -12,11 +12,31 @@ pub type Delivery = (Vec<u8>, Vec<u8>);
 pub enum Value {
     Str(Vec<u8>),
     List(VecDeque<Vec<u8>>),
+    Set(HashSet<Vec<u8>>),
 }
+
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct WrongType;
 
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum IncrError {
+    WrongType,
+    NotInteger,
+    Overflow,
+}
+
+
+fn parse_canonical_i64(bytes: &[u8]) -> Option<i64> {
+    let s = std::str::from_utf8(bytes).ok()?;
+    let n: i64 = s.parse().ok()?;
+    if n.to_string() == s {
+        Some(n)
+    } else {
+        None
+    }
+}
 
 struct Waiter {
     tx: oneshot::Sender<Delivery>,
@@ -27,6 +47,7 @@ struct Waiter {
 #[derive(Default)]
 pub struct DbState {
     pub data: HashMap<Vec<u8>, Value>,
+
     queues: HashMap<Vec<u8>, VecDeque<u64>>,
     waiters: HashMap<u64, Waiter>,
     next_waiter_id: u64,
@@ -37,7 +58,7 @@ impl DbState {
         match self.data.get(key) {
             None => Ok(None),
             Some(Value::Str(s)) => Ok(Some(s.clone())),
-            Some(Value::List(_)) => Err(WrongType),
+            Some(_) => Err(WrongType), // list or set
         }
     }
 
@@ -47,6 +68,30 @@ impl DbState {
 
     pub fn exists(&self, key: &[u8]) -> bool {
         self.data.contains_key(key)
+    }
+
+    pub fn sadd(&mut self, key: Vec<u8>, members: Vec<Vec<u8>>) -> Result<usize, WrongType> {
+        let entry = self
+            .data
+            .entry(key)
+            .or_insert_with(|| Value::Set(HashSet::new()));
+        match entry {
+            Value::Set(set) => Ok(members.into_iter().filter(|m| set.insert(m.clone())).count()),
+            _ => Err(WrongType),
+        }
+    }
+
+
+    pub fn incr(&mut self, key: &[u8]) -> Result<i64, IncrError> {
+        let current = match self.data.get(key) {
+            None => 0,
+            Some(Value::Str(s)) => parse_canonical_i64(s).ok_or(IncrError::NotInteger)?,
+            Some(_) => return Err(IncrError::WrongType),
+        };
+        let next = current.checked_add(1).ok_or(IncrError::Overflow)?;
+        self.data
+            .insert(key.to_vec(), Value::Str(next.to_string().into_bytes()));
+        Ok(next)
     }
 
     pub fn push(
@@ -71,7 +116,7 @@ impl DbState {
                     }
                     list.len()
                 }
-                Value::Str(_) => return Err(WrongType),
+                _ => return Err(WrongType),
             }
         };
 
@@ -79,12 +124,11 @@ impl DbState {
         Ok(len)
     }
 
-
     pub fn pop(&mut self, key: &[u8], front: bool) -> Result<Option<Vec<u8>>, WrongType> {
         match self.data.get(key) {
             None => return Ok(None),
-            Some(Value::Str(_)) => return Err(WrongType),
             Some(Value::List(_)) => {}
+            Some(_) => return Err(WrongType),
         }
         Ok(self.pop_list(key, front))
     }
@@ -108,7 +152,6 @@ impl DbState {
             .data
             .entry(key.to_vec())
             .or_insert_with(|| Value::List(VecDeque::new()));
-
         if let Value::List(list) = entry {
             if front {
                 list.push_front(value);
@@ -135,7 +178,6 @@ impl DbState {
         id
     }
 
-    /// Forget a waiter everywhere. Does nothing if it was already served.
     fn remove_waiter(&mut self, id: u64) {
         if let Some(w) = self.waiters.remove(&id) {
             self.unqueue(id, &w.keys);
@@ -185,7 +227,7 @@ impl DbState {
 }
 
 pub struct Server {
-    dbs: Vec<Mutex<DbState>>, // always NUM_DBS long
+    dbs: Vec<Mutex<DbState>>,
 }
 
 struct WaitGuard<'a> {
@@ -204,8 +246,7 @@ impl Drop for WaitGuard<'_> {
         }
         let mut state = self.server.lock(self.db);
         state.remove_waiter(self.id);
-        // We hold the lock and are no longer registered, so nothing can be
-        // sent to us anymore: try_recv gives a definitive answer.
+
         if let Ok((key, value)) = self.rx.try_recv() {
             state.restore(&key, value, self.front);
             state.serve_waiters(&key);
@@ -223,6 +264,7 @@ impl Server {
     pub fn lock(&self, index: usize) -> MutexGuard<'_, DbState> {
         self.dbs[index].lock().unwrap()
     }
+
 
     pub async fn blocking_pop(
         &self,
@@ -274,3 +316,136 @@ impl Server {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(s: &str) -> Vec<u8> {
+        s.as_bytes().to_vec()
+    }
+
+    #[test]
+    fn lpush_inserts_one_by_one() {
+        let mut db = DbState::default();
+        assert_eq!(db.push(v("k"), vec![v("1"), v("2"), v("3")], true), Ok(3));
+        match db.data.get(&v("k")[..]) {
+            Some(Value::List(l)) => {
+                let items: Vec<_> = l.iter().cloned().collect();
+                assert_eq!(items, vec![v("3"), v("2"), v("1")]);
+            }
+            _ => panic!("expected list"),
+        }
+    }
+
+    #[test]
+    fn rpush_appends_in_order() {
+        let mut db = DbState::default();
+        db.push(v("k"), vec![v("1"), v("2")], false).unwrap();
+        assert_eq!(db.push(v("k"), vec![v("3")], false), Ok(3));
+        match db.data.get(&v("k")[..]) {
+            Some(Value::List(l)) => {
+                let items: Vec<_> = l.iter().cloned().collect();
+                assert_eq!(items, vec![v("1"), v("2"), v("3")]);
+            }
+            _ => panic!("expected list"),
+        }
+    }
+
+    #[test]
+    fn wrong_types() {
+        let mut db = DbState::default();
+        db.set(v("s"), v("x"));
+        assert_eq!(db.push(v("s"), vec![v("a")], true), Err(WrongType));
+        db.push(v("l"), vec![v("a")], true).unwrap();
+        assert_eq!(db.get(b"l"), Err(WrongType));
+        db.set(v("l"), v("str"));
+        assert_eq!(db.get(b"l"), Ok(Some(v("str"))));
+    }
+
+    #[test]
+    fn databases_are_independent() {
+        let server = Server::new();
+        server.lock(0).set(v("k"), v("zero"));
+        assert!(!server.lock(1).exists(b"k"));
+        assert!(server.lock(0).exists(b"k"));
+    }
+
+    #[test]
+    fn pop_removes_empty_list() {
+        let mut db = DbState::default();
+        db.push(v("l"), vec![v("a")], false).unwrap();
+        assert_eq!(db.pop(b"l", true), Ok(Some(v("a"))));
+        assert!(!db.exists(b"l"));
+        assert_eq!(db.pop(b"l", true), Ok(None));
+    }
+
+    #[test]
+    fn sadd_counts_only_new_members() {
+        let mut db = DbState::default();
+        assert_eq!(db.sadd(v("s"), vec![v("a"), v("b"), v("a")]), Ok(2));
+        assert_eq!(db.sadd(v("s"), vec![v("a"), v("c")]), Ok(1));
+        db.set(v("str"), v("x"));
+        assert_eq!(db.sadd(v("str"), vec![v("a")]), Err(WrongType));
+        assert_eq!(db.get(b"s"), Err(WrongType)); // GET on a set
+        assert_eq!(db.pop(b"s", true), Err(WrongType)); // list pop on a set
+    }
+
+    #[test]
+    fn incr_rules() {
+        let mut db = DbState::default();
+        assert_eq!(db.incr(b"n"), Ok(1));
+        assert_eq!(db.incr(b"n"), Ok(2));
+        assert_eq!(db.get(b"n"), Ok(Some(v("2"))));
+        db.set(v("bad"), v("abc"));
+        assert_eq!(db.incr(b"bad"), Err(IncrError::NotInteger));
+        db.set(v("plus"), v("+5"));
+        assert_eq!(db.incr(b"plus"), Err(IncrError::NotInteger));
+        db.set(v("max"), v("9223372036854775807"));
+        assert_eq!(db.incr(b"max"), Err(IncrError::Overflow));
+        db.push(v("l"), vec![v("a")], true).unwrap();
+        assert_eq!(db.incr(b"l"), Err(IncrError::WrongType));
+    }
+
+    #[tokio::test]
+    async fn blocked_pop_is_served_by_push() {
+        let server = Server::new();
+        let s2 = Arc::clone(&server);
+        let h = tokio::spawn(async move { s2.blocking_pop(0, &[v("l")], true, None).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(server.lock(0).push(v("l"), vec![v("x")], false), Ok(1));
+        assert_eq!(h.await.unwrap(), Ok(Some((v("l"), v("x")))));
+        let state = server.lock(0);
+        assert!(!state.exists(b"l"));
+        assert!(state.waiters.is_empty() && state.queues.is_empty());
+    }
+
+    #[tokio::test]
+    async fn timeout_unregisters_waiter() {
+        let server = Server::new();
+        let r = server
+            .blocking_pop(0, &[v("a"), v("b")], true, Some(Duration::from_millis(50)))
+            .await;
+        assert_eq!(r, Ok(None));
+        let state = server.lock(0);
+        assert!(state.waiters.is_empty() && state.queues.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiter_is_cleaned_up() {
+        let server = Server::new();
+        let s2 = Arc::clone(&server);
+        let h = tokio::spawn(async move {
+            s2.blocking_pop(0, &[v("a"), v("b")], true, None).await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        h.abort();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        {
+            let state = server.lock(0);
+            assert!(state.waiters.is_empty() && state.queues.is_empty());
+        }
+
+        server.lock(0).push(v("a"), vec![v("x")], false).unwrap();
+        assert!(server.lock(0).exists(b"a"));
+    }
+}
