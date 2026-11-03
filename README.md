@@ -76,15 +76,15 @@ cargo test
 
 ### Supported commands
 
-| `PING [message]` | `+PONG`, or the message as a bulk string. Never takes a database lock (exempt from linearizability). |
-| `SELECT index` | Chooses database 0 to 15 (default 0). Only allowed as the first command of a session; later calls return an error. |
-| `GET key` | The string value, or nil. `WRONGTYPE` if the key holds a list or set. |
-| `SET key value` |Overwrites any existing value, including a list. |
-| `EXISTS key [key ...]` | How many of the keys exist. A key repeated in the arguments is counted each time. |
-| `LPUSH` / `RPUSH key element [element ...]` | Pushes to the head or tail and returns the new length. `LPUSH k a b c` gives the list `c b a`. |
-| `BLPOP` / `BRPOP key [key ...] timeout` | Pops from the head or tail of the first non-empty list, checking keys in the order given. Replies with `[key, value]`. Blocks if all are empty. **At most 5 keys.** The timeout is a float in seconds; `0` waits forever; a timeout replies with a null array. |
-| `SADD key member [member ...]` | Adds members to a set and returns how many were new. |
-| `INCR key` | Adds one to an integer string (missing key counts as 0) and returns the new value.  |
+1. `PING [message]` | `+PONG`, or the message as a bulk string. Never takes a database lock (exempt from linearizability).
+3. `SELECT index` | Chooses database 0 to 15 (default 0). Only allowed as the first command of a session; later calls return an error.
+5.  `GET key` | The string value, or nil. `WRONGTYPE` if the key holds a list or set. 
+6.  `SET key value` |Overwrites any existing value, including a list. 
+7.  `EXISTS key [key ...]` | How many of the keys exist. A key repeated in the arguments is counted each time. 
+8. `LPUSH` / `RPUSH key element [element ...]` | Pushes to the head or tail and returns the new length. `LPUSH k a b c` gives the list `c b a`. 
+9.  `BLPOP` / `BRPOP key [key ...] timeout` | Pops from the head or tail of the first non-empty list, checking keys in the order given. Replies with `[key, value]`. Blocks if all are empty. **At most 5 keys.** The timeout is a float in seconds; `0` waits forever; a timeout replies with a null array. 
+10. `SADD key member [member ...]` | Adds members to a set and returns how many were new. 
+11. `INCR key` | Adds one to an integer string (missing key counts as 0) and returns the new value.  
 
 
 ## Linearizability 
@@ -101,27 +101,39 @@ across an `.await`.
 1. **Check and register are atomic.** `BLPOP` looks at its keys and, if all are empty,
    registers as a waiter in the same lock hold that pushes use. A push cannot slip in
    between, so a wake-up cannot be missed.
+   
    Functions: `Server::blocking_pop` (takes the lock with `Server::lock`, tries
    `DbState::pop` on each key in order, then registers with `DbState::add_waiter`).
+
+   
 2. **Pushes hand elements over directly.** After a push stores its elements (and
    remembers the length to return), it gives elements to waiting clients, still under
    the lock. The blocked pop takes effect at the moment of the push that supplied its
    element. A non-empty list therefore never has waiters, so a new `BLPOP` can never
    jump ahead of a client that was already waiting.
+   
    Functions: `DbState::push` (stores the elements, then calls `DbState::serve_waiters`,
    which takes each element with `DbState::pop_list` and sends it through the waiter's channel).
+
+   
 3. **First come, first served.** Each key has a queue of waiters. The oldest one is served first.
    `BLPOP` takes from the head and `BRPOP` from the tail, whichever the waiter asked for.
+
+
    Functions: `DbState::add_waiter` (adds the waiter id to the end of each key's queue),
    `DbState::serve_waiters` (serves the oldest id first), `DbState::pop_list` (takes from the
    head or tail depending on the waiter's `front` flag); the `BLPOP`/`BRPOP` arm of `execute`
    in `commands.rs` sets that direction.
+
+   
 4. **A client waiting on several keys is served once.** It owns a single channel
    but is listed in the queue of each key. When it is served, it is removed from all
    its other queues in the same step.
    Functions: `DbState::add_waiter` (one channel, one id listed in every key's queue),
    `DbState::serve_waiters`, `DbState::unqueue` and `DbState::remove_waiter` (remove the id
    from the other queues).
+
+   
 5. **Timeout race.** If the timeout fires just as a push delivers an element, the
    client takes the lock, unregisters itself, and only then looks in its channel.
    After it is unregistered nobody can deliver to it, so the answer is final: the
@@ -129,6 +141,8 @@ across an `.await`.
    Functions: `Server::blocking_pop` (waits with `tokio::time::timeout`, then takes the lock,
    calls `DbState::remove_waiter`, and checks the channel with `try_recv`); `parse_timeout`
    in `commands.rs` turns the timeout argument into a duration (or "wait forever").
+
+   
 6. **Disconnects.** While a command runs, the connection task keeps watching the
    socket. If the client leaves, the waiting command is dropped and a small guard
    removes the waiter. If an element was already delivered but never read, it is put
