@@ -39,9 +39,6 @@ redis-cli -p 6380 -n 1 GET k            # "v"
 redis-cli -p 6380 GET k                 # (nil): this is database 0
 ```
 
-Each `redis-cli` call is a new connection, which is why `-n` works: `SELECT`
-must be the first command of a session.
-
 
 ### 4. Blocking commands using two terminals
 
@@ -129,6 +126,8 @@ across an `.await`.
 4. **A client waiting on several keys is served once.** It owns a single channel
    but is listed in the queue of each key. When it is served, it is removed from all
    its other queues in the same step.
+
+   
    Functions: `DbState::add_waiter` (one channel, one id listed in every key's queue),
    `DbState::serve_waiters`, `DbState::unqueue` and `DbState::remove_waiter` (remove the id
    from the other queues).
@@ -138,6 +137,8 @@ across an `.await`.
    client takes the lock, unregisters itself, and only then looks in its channel.
    After it is unregistered nobody can deliver to it, so the answer is final: the
    element is returned instead of being lost.
+
+   
    Functions: `Server::blocking_pop` (waits with `tokio::time::timeout`, then takes the lock,
    calls `DbState::remove_waiter`, and checks the channel with `try_recv`); `parse_timeout`
    in `commands.rs` turns the timeout argument into a duration (or "wait forever").
@@ -147,6 +148,8 @@ across an `.await`.
    socket. If the client leaves, the waiting command is dropped and a small guard
    removes the waiter. If an element was already delivered but never read, it is put
    back at the end it came from and offered to the next waiter.
+
+   
    Functions: `handle` in `connection.rs` (`tokio::select!` keeps reading the socket while
    a command runs); the `Drop` implementation of `WaitGuard` in `db.rs`, which calls
    `DbState::remove_waiter`, `DbState::restore` and `DbState::serve_waiters`.
