@@ -186,7 +186,7 @@ printf '*1\r\n$4\r\nPING\r\n*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\n1\r\n*2\r\n$3\r\
   never lose an update and no two clients ever receive the same value. A non-integer
   value gives `ERR value is not an integer or out of range`, and overflow is reported instead of wrapping.
 
-  ```
+```
 redis-cli -p 6380 incr counter          # (integer) 1
 redis-cli -p 6380 incr counter          # (integer) 2
 redis-cli -p 6380 get counter           # "2"
