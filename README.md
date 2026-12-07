@@ -173,7 +173,10 @@ across an `.await`.
   helpers `parse_at` and `read_line`); `parse_command` and `execute` in `commands.rs`
   (turn a request into a reply); `Frame::encode` in `frame.rs` (writes the reply bytes);
   `serve` in `server.rs` (one task per connection).
-
+```
+# Send three commands in one write, using RESP arrays
+printf '*1\r\n$4\r\nPING\r\n*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\n1\r\n*2\r\n$3\r\nGET\r\n$1\r\nk\r\n' | nc -q1 127.0.0.1 6380
+```
 
 ## Atomicity 
 ### 2 commands are implemented 
@@ -182,5 +185,17 @@ across an `.await`.
 - **`INCR key`** reads, adds one and writes back under the lock, so concurrent increments
   never lose an update and no two clients ever receive the same value. A non-integer
   value gives `ERR value is not an integer or out of range`, and overflow is reported instead of wrapping.
+
+  ```
+redis-cli -p 6380 incr counter          # (integer) 1
+redis-cli -p 6380 incr counter          # (integer) 2
+redis-cli -p 6380 get counter           # "2"
+redis-cli -p 6380 set s hello
+redis-cli -p 6380 incr s                # error: value is not an integer
+redis-cli -p 6380 rpush l x
+redis-cli -p 6380 incr l                # WRONGTYPE
+redis-cli -p 6380 set big 9223372036854775807
+redis-cli -p 6380 incr big              # error: increment would overflow
+  ```
 
 
